@@ -40,26 +40,15 @@ const CLASSIFIER_URL = "https://ollama.com/v1/systemone";
 const CLASSIFIER_TIMEOUT_MS = 6000;
 /** Bytes of each stream carried in the completion message. */
 const TAIL_BYTES = 2000;
-
 /**
- * Wake throttle. A fast-failing command is the dangerous case: `make` with no
- * Makefile exits in 0.1 s with status 2, the wake starts a turn, the model
- * reads the failure as something to fix and runs the same command again, and
- * each retry produces its own wake. Observed live: eight calls and twenty log
- * files before the process was killed by hand. A wake past this budget is still
- * delivered and still visible, but it does not start a turn, so the loop cannot
- * spin without a human in it.
+ * Heartbeat interval for running jobs. Most bash calls are expected to exit, so
+ * silence from a job usually means it is stuck rather than intentional, and a
+ * stuck job would otherwise block the session with nothing to show for it. The
+ * cost of the beat is one turn per interval per running job, which is why a job
+ * that is meant to outlive the session (a server, follow-mode output) can turn
+ * it off.
  */
-const WAKE_WINDOW_MS = 60_000;
-const WAKE_LIMIT = 3;
-const wakeTimes: number[] = [];
-
-function wakeMayStartTurn(): boolean {
-  const now = Date.now();
-  while (wakeTimes.length > 0 && now - wakeTimes[0] > WAKE_WINDOW_MS) wakeTimes.shift();
-  wakeTimes.push(now);
-  return wakeTimes.length <= WAKE_LIMIT;
-}
+const HEARTBEAT_MS = 60_000;
 
 const bashSchema = Type.Object({
   command: Type.String({ description: "The bash command to execute" }),
@@ -69,13 +58,24 @@ const bashSchema = Type.Object({
         "Foreground only: seconds to allow before the command is killed. Ignored for commands that are backgrounded.",
     }),
   ),
+  heartbeat: Type.Optional(
+    Type.Boolean({
+      description:
+        "Background only: report every 60 s that the job is still running. Defaults to true, because a command that never exits by accident would otherwise hang the session with no signal. Set false when launching something that is meant to keep running, such as a server or follow-mode output.",
+    }),
+  ),
 });
 
 type Verdict = "short" | "long";
 
+/** What the classifier returned, kept whole so a bad verdict can be explained later. */
 interface Classification {
   verdict: Verdict;
   confidence: number | null;
+  /** Per-label probabilities, absent when the classifier did not answer. */
+  probabilities: Record<string, number> | null;
+  /** Round-trip time of the classification request itself, in milliseconds. */
+  latencyMs: number | null;
   /** Why this verdict was reached, shown in the result so the choice is auditable. */
   reason: string;
 }
@@ -86,6 +86,8 @@ interface Job {
   command: string;
   outputPath: string;
   startedAt: number;
+  heartbeatTimer: NodeJS.Timeout | null;
+  heartbeatCount: number;
 }
 
 const jobs = new Map<string, Job>();
@@ -119,6 +121,27 @@ function tail(path: string): string {
 }
 
 /**
+ * Format a classification as the lines the model sees. Used both when a command
+ * is backgrounded and when it is classified short, so a wrong verdict can be
+ * interrogated in either direction without re-running anything.
+ */
+function describeClassification(classification: Classification): string {
+  const { verdict, confidence, probabilities, latencyMs, reason } = classification;
+  const lines = [`Classification: ${verdict} (${reason})`];
+  const parts: string[] = [`model ${CLASSIFIER_MODEL}`];
+  if (confidence !== null) parts.push(`confidence ${confidence.toFixed(2)}`);
+  if (latencyMs !== null) parts.push(`latency ${latencyMs} ms`);
+  lines.push(`  ${parts.join(", ")}`);
+  if (probabilities) {
+    const spread = Object.entries(probabilities)
+      .map(([label, p]) => `${label} ${p.toFixed(3)}`)
+      .join(", ");
+    lines.push(`  probabilities: ${spread}`);
+  }
+  return lines.join("\n");
+}
+
+/**
  * Ask the decision model whether this command is short or long.
  *
  * The criteria are written as definitions rather than examples on purpose: the
@@ -130,7 +153,13 @@ function tail(path: string): string {
 async function classify(command: string): Promise<Classification> {
   const key = process.env.OLLAMA_API_KEY?.trim();
   if (!key) {
-    return { verdict: "long", confidence: null, reason: "no OLLAMA_API_KEY; backgrounded" };
+    return {
+      verdict: "long",
+      confidence: null,
+      probabilities: null,
+      latencyMs: null,
+      reason: "no OLLAMA_API_KEY; backgrounded",
+    };
   }
 
   const body = {
@@ -152,6 +181,7 @@ async function classify(command: string): Promise<Classification> {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLASSIFIER_TIMEOUT_MS);
+  const startedAt = Date.now();
   try {
     const response = await fetch(CLASSIFIER_URL, {
       method: "POST",
@@ -162,28 +192,57 @@ async function classify(command: string): Promise<Classification> {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    const latencyMs = Date.now() - startedAt;
     if (!response.ok) {
       return {
         verdict: "long",
         confidence: null,
+        probabilities: null,
+        latencyMs,
         reason: `classifier answered ${response.status}; backgrounded`,
       };
     }
     const payload = (await response.json()) as {
-      answers?: Record<string, { choice?: unknown; confidence?: unknown }>;
+      answers?: Record<
+        string,
+        { choice?: unknown; confidence?: unknown; probabilities?: unknown }
+      >;
     };
     const answer = payload.answers?.duration;
     if (!answer || typeof answer.choice !== "string") {
-      return { verdict: "long", confidence: null, reason: "classifier gave no label; backgrounded" };
+      return {
+        verdict: "long",
+        confidence: null,
+        probabilities: null,
+        latencyMs,
+        reason: "classifier gave no label; backgrounded",
+      };
     }
     const confidence = typeof answer.confidence === "number" ? answer.confidence : null;
-    if (answer.choice === "short") {
-      return { verdict: "short", confidence, reason: "classifier: short" };
+    // The payload carries per-label probabilities alongside the chosen label.
+    // Kept only when every value is a number, so a shape change yields absent
+    // stats rather than a half-parsed object.
+    let probabilities: Record<string, number> | null = null;
+    const raw = answer.probabilities;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const entries = Object.entries(raw as Record<string, unknown>);
+      if (entries.length > 0 && entries.every(([, value]) => typeof value === "number")) {
+        probabilities = Object.fromEntries(entries) as Record<string, number>;
+      }
     }
-    return { verdict: "long", confidence, reason: "classifier: long" };
+    if (answer.choice === "short") {
+      return { verdict: "short", confidence, probabilities, latencyMs, reason: "classifier: short" };
+    }
+    return { verdict: "long", confidence, probabilities, latencyMs, reason: "classifier: long" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { verdict: "long", confidence: null, reason: `classifier unreachable (${message}); backgrounded` };
+    return {
+      verdict: "long",
+      confidence: null,
+      probabilities: null,
+      latencyMs: Date.now() - startedAt,
+      reason: `classifier unreachable (${message}); backgrounded`,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -205,6 +264,7 @@ function startJob(
   pi: ExtensionAPI,
   command: string,
   cwd: string,
+  heartbeat: boolean,
 ): Job {
   const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const outputPath = join(logDirectory(), `${id}.log`);
@@ -232,10 +292,45 @@ function startJob(
     command,
     outputPath,
     startedAt: Date.now(),
+    heartbeatTimer: null,
+    heartbeatCount: 0,
   };
   jobs.set(id, job);
 
+  /**
+   * Stop the beat. Called on every terminal path -- exit, spawn error -- so a
+   * finished job cannot keep waking the session from beyond its own log.
+   */
+  const stopHeartbeat = () => {
+    if (job.heartbeatTimer !== null) {
+      clearInterval(job.heartbeatTimer);
+      job.heartbeatTimer = null;
+    }
+  };
+
+  if (heartbeat) {
+    job.heartbeatTimer = setInterval(() => {
+      job.heartbeatCount += 1;
+      const elapsed = Math.round((Date.now() - job.startedAt) / 1000);
+      // The log tail is included because "still running" without evidence is a
+      // prompt to go and read the file, which is exactly what the beat exists
+      // to avoid. Output since the last beat is the evidence.
+      const out = tail(outputPath);
+      const parts = [
+        `Background command still running after ${elapsed}s (${id}, beat ${job.heartbeatCount}).`,
+        `$ ${command}`,
+        `Output: ${outputPath}`,
+      ];
+      if (out) parts.push(`--- output (tail) ---\n${out.trimEnd()}`);
+      pi.sendMessage(
+        { customType: "auto-bash", content: parts.join("\n"), display: true },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    }, HEARTBEAT_MS);
+  }
+
   child.on("error", (error: Error) => {
+    stopHeartbeat();
     jobs.delete(id);
     pi.sendMessage(
       {
@@ -248,6 +343,7 @@ function startJob(
   });
 
   child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+    stopHeartbeat();
     jobs.delete(id);
     const elapsed = ((Date.now() - job.startedAt) / 1000).toFixed(1);
     const outcome =
@@ -257,21 +353,18 @@ function startJob(
       `Background command finished: ${outcome} after ${elapsed}s (${id}).`,
       `$ ${command}`,
     ];
+    if (job.heartbeatCount > 0) {
+      parts.push(`Sent ${job.heartbeatCount} heartbeat(s) while it ran.`);
+    }
     if (out) parts.push(`--- output (tail) ---\n${out.trimEnd()}`);
     if (code !== 0) {
       parts.push(
         "It failed. Address the cause before running it again; rerunning the same command unchanged will fail the same way.",
       );
     }
-    const triggerTurn = wakeMayStartTurn();
-    if (!triggerTurn) {
-      parts.push(
-        `This is wake ${wakeTimes.length} within ${WAKE_WINDOW_MS / 1000}s, so no turn is being started. Report the result when the user next speaks.`,
-      );
-    }
     pi.sendMessage(
       { customType: "auto-bash", content: parts.join("\n"), display: true },
-      { deliverAs: "followUp", triggerTurn },
+      { deliverAs: "followUp", triggerTurn: true },
     );
   });
 
@@ -285,30 +378,62 @@ export default function (pi: ExtensionAPI) {
     name: "bash",
     label: "bash",
     description:
-      "Execute a bash command. Commands that finish quickly return their output directly. Commands that may run for a while are started in the background automatically: the call returns `(async)` immediately, the job details arrive as a separate note, and you are woken when the command exits. You do not choose which happens, and you never need to wait, sleep or poll for a command to finish.",
+      "Execute a bash command. Commands that finish quickly return their output directly. Commands that may run for a while are started in the background automatically: the call returns `(async)` immediately, the job details arrive as a separate note, and you are woken when the command exits. A backgrounded command also reports every 60 seconds that it is still running, unless `heartbeat: false` is passed. You do not choose which happens, and you never need to wait, sleep or poll for a command to finish.",
     promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
     promptGuidelines: [
       "A result of `(async)` means the command is still running in the background and you will be woken with its exit status and the tail of its output. Do not poll its log file in the meantime.",
       "Never use sleep, timeout or a wait loop to wait for anything. If a command needs time, it is already backgrounded.",
+      "Pass `heartbeat: false` when launching something meant to keep running, such as a server or follow-mode output, so it does not report every minute.",
+      "Every backgrounded and every short-classified command carries a hidden `Classification:` note with the verdict, confidence, probabilities and latency. Refer to it when asked how a command was classified.",
     ],
     parameters: bashSchema,
 
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const command = params.command.trim();
-      const tool = createBashToolDefinition(ctx.cwd);
 
       // An empty command is a no-op, and every engine answers it in
       // milliseconds; classifying it spends a round trip to learn nothing.
-      const { verdict, confidence, reason } = command
+      const classification: Classification = command
         ? await classify(command)
-        : { verdict: "short" as Verdict, confidence: null, reason: "empty command" };
+        : {
+            verdict: "short",
+            confidence: null,
+            probabilities: null,
+            latencyMs: null,
+            reason: "empty command",
+          };
 
-      if (verdict === "short") {
-        return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+      if (classification.verdict === "short") {
+        // Built here rather than before classification: a backgrounded command
+        // never calls the built-in implementation, so constructing it up front
+        // would allocate a definition that is immediately discarded.
+        const tool = createBashToolDefinition(ctx.cwd);
+        const result = await tool.execute(toolCallId, params, signal, onUpdate, ctx);
+        // The verdict is invisible in the output: a short command looks like a
+        // plain foreground run, so a misclassification to "short" leaves no
+        // trace to ask about later. The stats travel as a hidden message for the
+        // same reason they do on the backgrounded path -- they answer "why did
+        // you decide that", which is a question about the decision, not output.
+        if (command) {
+          pi.sendMessage(
+            {
+              customType: "auto-bash",
+              display: false,
+              content: [
+                "Command ran in the foreground; it was classified short.",
+                describeClassification(classification),
+                "",
+                "If that was wrong -- the command actually took a long time or should have run in the background -- say so, and it can be reported as a misclassification.",
+              ].join("\n"),
+            },
+            { deliverAs: "steer" },
+          );
+        }
+        return result;
       }
 
-      const job = startJob(pi, command, ctx.cwd);
-      const certain = confidence === null ? reason : `${reason}, confidence ${confidence.toFixed(2)}`;
+      const heartbeat = params.heartbeat ?? true;
+      const job = startJob(pi, command, ctx.cwd, heartbeat);
 
       // The handle is for the model, not the reader. A backgrounded command is a
       // two-line event in the transcript -- the command, then `(async)` -- and
@@ -322,12 +447,14 @@ export default function (pi: ExtensionAPI) {
           customType: "auto-bash",
           display: false,
           content: [
-            `Command backgrounded automatically (${certain}).`,
+            "Command backgrounded automatically.",
+            describeClassification(classification),
             "It is running detached; you will be woken with its exit status and the tail of its output.",
             "",
-            `Job:    ${job.id}`,
-            `PID:    ${job.pid ?? "unknown"}`,
-            `Output: ${job.outputPath}`,
+            `Job:       ${job.id}`,
+            `PID:       ${job.pid ?? "unknown"}`,
+            `Output:    ${job.outputPath}`,
+            `Heartbeat: ${heartbeat ? `every ${HEARTBEAT_MS / 1000}s` : "off"}`,
             "",
             "Stop here. Do not poll, sleep or read the log file; the completion message is coming.",
           ].join("\n"),

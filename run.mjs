@@ -6,6 +6,7 @@
  *
  *   node run.mjs <command>        one call, print the result
  *   node run.mjs --wait <command> keep the process alive until the job wakes
+ *   add --no-heartbeat to exercise the suppression parameter
  */
 
 const { default: extension } = await import("./index.ts");
@@ -33,7 +34,12 @@ if (!pi.tool) throw new Error("extension registered no tool");
 const args = process.argv.slice(2);
 const wait = args[0] === "--wait";
 if (wait) args.shift();
+const heartbeatOff = args[0] === "--no-heartbeat";
+if (heartbeatOff) args.shift();
 const command = args.join(" ");
+
+const params = { command };
+if (heartbeatOff) params.heartbeat = false;
 
 const ctx = {
   cwd: process.cwd(),
@@ -44,7 +50,7 @@ const ctx = {
   },
 };
 const started = Date.now();
-const result = await pi.tool.execute("call-1", { command }, undefined, undefined, ctx);
+const result = await pi.tool.execute("call-1", params, undefined, undefined, ctx);
 const elapsed = ((Date.now() - started) / 1000).toFixed(2);
 
 console.log(`tool: ${pi.tool.name}  (elapsed ${elapsed}s)`);

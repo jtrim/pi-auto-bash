@@ -22,14 +22,34 @@ immediately and the job id, pid and log path arrive in a hidden message, so the
 transcript shows the command and one short result. When the process exits, the
 session is woken with its exit status, the command and the tail of its output.
 
-Wakes are throttled to three per minute. A fast-failing command otherwise wakes
-the session, the failure reads as something to fix, the command is rerun, and each
-rerun produces another wake — a loop with no human in it.
+Wakes are never suppressed. A backgrounded command always produces a message the
+agent can respond to when it exits, and that message starts a turn.
+
+A running job reports every 60 seconds that it is still running. Most bash calls
+are expected to exit, so silence from a job usually means it is stuck rather than
+intentional, and a stuck job would otherwise block the session with nothing to
+show for it. Because the beat costs one turn per running job per interval, a
+command that is meant to outlive the session — a server, follow-mode output — can
+pass `heartbeat: false` to silence it.
+
+Every decision is inspectable. Each call, whether it ran in the foreground or was
+backgrounded, carries a hidden `Classification:` note recording the verdict, the
+model's confidence, the per-label probabilities the classifier returned, and the
+round-trip latency, so a wrong verdict can be asked about later without re-running
+the command.
 
 Classification uses `clef:27b` on Ollama Cloud's `/v1/systemone`, one call per
 command, roughly half a second. Any failure to classify backgrounds the command:
 a mis-backgrounded `ls` costs one wake and a short log, a mis-foregrounded build
 costs the prompt.
+
+## Parameters
+
+- `command` — the command to run.
+- `timeout` — foreground only; seconds before the command is killed. Ignored for
+  backgrounded commands.
+- `heartbeat` — background only; defaults to `true`. Set `false` for a command
+  that is meant to keep running.
 
 ## Requirements
 
@@ -53,4 +73,5 @@ to let this one own the name.
 - `run.mjs` — local harness that loads the extension with a fake `pi` and drives
   `execute()` directly, so classification, the foreground path and the background
   job can be exercised without a model or a TUI:
-  `node run.mjs "make"`, `node run.mjs --wait "make"`
+  `node run.mjs "make"`, `node run.mjs --wait "make"`,
+  `node run.mjs --wait --no-heartbeat "npm start"`
