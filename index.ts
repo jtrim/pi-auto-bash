@@ -142,6 +142,28 @@ function describeClassification(classification: Classification): string {
 }
 
 /**
+ * One-line form of a classification, for the short path. That note is a record
+ * and nothing answers it, so it states the verdict and the stats and stops: the
+ * three-line form below is kept for the backgrounded path, where the model reads
+ * the same stats next to a job handle it has to act on.
+ */
+function summarizeClassification(classification: Classification): string {
+  const { confidence, probabilities, latencyMs } = classification;
+  const parts: string[] = [
+    confidence === null ? CLASSIFIER_MODEL : `${CLASSIFIER_MODEL} ${confidence.toFixed(2)}`,
+  ];
+  if (latencyMs !== null) parts.push(`${latencyMs} ms`);
+  if (probabilities) {
+    const spread = Object.entries(probabilities)
+      // The leading zero is dropped so the spread reads as a ratio.
+      .map(([label, p]) => `${label} ${p.toFixed(3).replace(/^0/, "")}`)
+      .join(" / ");
+    parts.push(spread);
+  }
+  return `[auto-bash] classified short (${parts.join(", ")}). Informational only.`;
+}
+
+/**
  * Ask the decision model whether this command is short or long.
  *
  * The criteria are written as definitions rather than examples on purpose: the
@@ -384,7 +406,7 @@ export default function (pi: ExtensionAPI) {
       "A result of `(async)` means the command is still running in the background and you will be woken with its exit status and the tail of its output. Do not poll its log file in the meantime.",
       "Never use sleep, timeout or a wait loop to wait for anything. If a command needs time, it is already backgrounded.",
       "Pass `heartbeat: false` when launching something meant to keep running, such as a server or follow-mode output, so it does not report every minute.",
-      "Every backgrounded and every short-classified command carries a hidden `Classification:` note with the verdict, confidence, probabilities and latency. Refer to it when asked how a command was classified.",
+      "Every backgrounded and every short-classified command carries a hidden note holding the classifier's verdict, confidence, probabilities and latency. The short-path note is a single line marked informational: it is a record, not something to respond to. Refer to either only when asked how a command was classified.",
     ],
     parameters: bashSchema,
 
@@ -414,17 +436,14 @@ export default function (pi: ExtensionAPI) {
         // trace to ask about later. The stats travel as a hidden message for the
         // same reason they do on the backgrounded path -- they answer "why did
         // you decide that", which is a question about the decision, not output.
+        // One line, marked informational: nothing here is a request, and text
+        // that invites a reply gets treated as one.
         if (command) {
           pi.sendMessage(
             {
               customType: "auto-bash",
               display: false,
-              content: [
-                "Command ran in the foreground; it was classified short.",
-                describeClassification(classification),
-                "",
-                "If that was wrong -- the command actually took a long time or should have run in the background -- say so, and it can be reported as a misclassification.",
-              ].join("\n"),
+              content: summarizeClassification(classification),
             },
             { deliverAs: "steer" },
           );
