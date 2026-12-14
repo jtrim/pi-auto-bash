@@ -1,0 +1,14 @@
+{
+  "name": "pi-auto-bash",
+  "version": "0.1.0",
+  "description": "Pi extension that replaces the bash tool with one that decides for itself whether a command runs in the foreground or in the background",
+  "private": true,
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
