@@ -93,6 +93,23 @@ interface Job {
 const jobs = new Map<string, Job>();
 
 /**
+ * How many commands are still running in the background.
+ *
+ * A backgrounded command ends the agent's turn immediately; the turn resumes
+ * only when the job exits. Anything that needs to know whether the session is
+ * really finished -- the project watcher, before it hands over the next ticket
+ * -- has to ask this, because a settled turn means "not thinking", not "not
+ * working". Published on the global object rather than imported: extensions are
+ * separate packages, and both of these load into the same session process.
+ * Absent when this extension is not installed, which the reader treats as zero.
+ */
+declare global {
+	var __piBackgroundJobs: (() => number) | undefined;
+}
+
+globalThis.__piBackgroundJobs = () => jobs.size;
+
+/**
  * Logs go under the system temp directory, not the agent directory. These are
  * disposable transcripts of one run: keeping them beside the session data means
  * they accumulate forever with nothing to tell the reader which are still
@@ -142,10 +159,12 @@ function describeClassification(classification: Classification): string {
 }
 
 /**
- * One-line form of a classification, for the short path. That note is a record
- * and nothing answers it, so it states the verdict and the stats and stops: the
- * three-line form below is kept for the backgrounded path, where the model reads
- * the same stats next to a job handle it has to act on.
+ * One-line form of a classification, appended to a short command's own output.
+ * It rides inside the tool result rather than in a separate hidden message: a
+ * second message arriving alongside the one the model asked for reads as a
+ * second thing to answer, and the stats are one record, not output to act on.
+ * The three-line form above is kept for the backgrounded path, where the model
+ * reads the same stats next to a job handle it has to act on.
  */
 function summarizeClassification(classification: Classification): string {
   const { confidence, probabilities, latencyMs } = classification;
@@ -160,7 +179,7 @@ function summarizeClassification(classification: Classification): string {
       .join(" / ");
     parts.push(spread);
   }
-  return `[auto-bash] classified short (${parts.join(", ")}). Informational only.`;
+  return `Diagnostics: classified short (${parts.join(", ")}).`;
 }
 
 /**
@@ -406,7 +425,7 @@ export default function (pi: ExtensionAPI) {
       "A result of `(async)` means the command is still running in the background and you will be woken with its exit status and the tail of its output. Do not poll its log file in the meantime.",
       "Never use sleep, timeout or a wait loop to wait for anything. If a command needs time, it is already backgrounded.",
       "Pass `heartbeat: false` when launching something meant to keep running, such as a server or follow-mode output, so it does not report every minute.",
-      "Every backgrounded and every short-classified command carries a hidden note holding the classifier's verdict, confidence, probabilities and latency. The short-path note is a single line marked informational: it is a record, not something to respond to. Refer to either only when asked how a command was classified.",
+      "Every backgrounded command carries a hidden note holding the classifier's verdict, the reason for it, confidence, probabilities and latency. A short-classified command carries the same stats as one `Diagnostics:` line appended to its output. Refer to either only when asked how a command was classified.",
     ],
     parameters: bashSchema,
 
@@ -433,22 +452,18 @@ export default function (pi: ExtensionAPI) {
         const result = await tool.execute(toolCallId, params, signal, onUpdate, ctx);
         // The verdict is invisible in the output: a short command looks like a
         // plain foreground run, so a misclassification to "short" leaves no
-        // trace to ask about later. The stats travel as a hidden message for the
-        // same reason they do on the backgrounded path -- they answer "why did
-        // you decide that", which is a question about the decision, not output.
-        // One line, marked informational: nothing here is a request, and text
-        // that invites a reply gets treated as one.
-        if (command) {
-          pi.sendMessage(
-            {
-              customType: "auto-bash",
-              display: false,
-              content: summarizeClassification(classification),
-            },
-            { deliverAs: "steer" },
-          );
-        }
-        return result;
+        // trace to ask about later. The line goes into the result itself, as one
+        // more text block after the command's own output -- a separate hidden
+        // message would arrive as a second thing in the transcript, and the
+        // model has to spend a turn working out that it is not one.
+        if (!command) return result;
+        return {
+          ...result,
+          content: [
+            ...result.content,
+            { type: "text" as const, text: summarizeClassification(classification) },
+          ],
+        };
       }
 
       const heartbeat = params.heartbeat ?? true;

@@ -7,6 +7,7 @@
  *   node run.mjs <command>        one call, print the result
  *   node run.mjs --wait <command> keep the process alive until the job wakes
  *   add --no-heartbeat to exercise the suppression parameter
+ *   add --async to bypass the classifier and force the background path
  */
 
 const { default: extension } = await import("./index.ts");
@@ -36,10 +37,13 @@ const wait = args[0] === "--wait";
 if (wait) args.shift();
 const heartbeatOff = args[0] === "--no-heartbeat";
 if (heartbeatOff) args.shift();
+const forcedAsync = args[0] === "--async";
+if (forcedAsync) args.shift();
 const command = args.join(" ");
 
 const params = { command };
 if (heartbeatOff) params.heartbeat = false;
+if (forcedAsync) params.async = true;
 
 const ctx = {
   cwd: process.cwd(),

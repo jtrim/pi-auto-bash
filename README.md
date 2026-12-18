@@ -22,6 +22,13 @@ immediately and the job id, pid and log path arrive in a hidden message, so the
 transcript shows the command and one short result. When the process exits, the
 session is woken with its exit status, the command and the tail of its output.
 
+The decision is the tool's, but it is not final: `async: true` skips the
+classifier and always runs the command in the background. That exists for the
+case the agent can see and the classifier cannot — a load, a restore, a command
+whose length is unbounded by construction. It cannot force a command into the
+foreground, because a mis-foregrounded build is the failure the extension exists
+to prevent.
+
 Wakes are never suppressed. A backgrounded command always produces a message the
 agent can respond to when it exits, and that message starts a turn.
 
@@ -36,7 +43,8 @@ Every decision is inspectable. Each call, whether it ran in the foreground or wa
 backgrounded, carries a hidden `Classification:` note recording the verdict, the
 model's confidence, the per-label probabilities the classifier returned, and the
 round-trip latency, so a wrong verdict can be asked about later without re-running
-the command.
+the command. A forced call says so instead of reporting statistics it never
+gathered.
 
 Classification uses `clef:27b` on Ollama Cloud's `/v1/systemone`, one call per
 command, roughly half a second. Any failure to classify backgrounds the command:
@@ -50,6 +58,8 @@ costs the prompt.
   backgrounded commands.
 - `heartbeat` — background only; defaults to `true`. Set `false` for a command
   that is meant to keep running.
+- `async` — defaults to absent. `true` skips the classifier and runs the command
+  in the background.
 
 ## Requirements
 
@@ -74,4 +84,5 @@ to let this one own the name.
   `execute()` directly, so classification, the foreground path and the background
   job can be exercised without a model or a TUI:
   `node run.mjs "make"`, `node run.mjs --wait "make"`,
-  `node run.mjs --wait --no-heartbeat "npm start"`
+  `node run.mjs --wait --no-heartbeat "npm start"`,
+  `node run.mjs --wait --async "ls"`
