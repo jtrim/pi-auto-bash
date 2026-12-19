@@ -64,6 +64,12 @@ const bashSchema = Type.Object({
         "Background only: report every 60 s that the job is still running. Defaults to true, because a command that never exits by accident would otherwise hang the session with no signal. Set false when launching something that is meant to keep running, such as a server or follow-mode output.",
     }),
   ),
+  async: Type.Optional(
+    Type.Boolean({
+      description:
+        "Force the command into the background, skipping the classifier. Use when you know the work is unbounded and want to start it without spending a classification round trip. Cannot force a command into the foreground; omit it to let the classifier decide.",
+    }),
+  ),
 });
 
 type Verdict = "short" | "long";
@@ -419,31 +425,46 @@ export default function (pi: ExtensionAPI) {
     name: "bash",
     label: "bash",
     description:
-      "Execute a bash command. Commands that finish quickly return their output directly. Commands that may run for a while are started in the background automatically: the call returns `(async)` immediately, the job details arrive as a separate note, and you are woken when the command exits. A backgrounded command also reports every 60 seconds that it is still running, unless `heartbeat: false` is passed. You do not choose which happens, and you never need to wait, sleep or poll for a command to finish.",
+      "Execute a bash command. Commands that finish quickly return their output directly. Commands that may run for a while are started in the background automatically: the call returns `(async)` immediately, the job details arrive as a separate note, and you are woken when the command exits. A backgrounded command also reports every 60 seconds that it is still running, unless `heartbeat: false` is passed. You do not choose which happens, and you never need to wait, sleep or poll for a command to finish. Passing `async: true` forces the background path and skips classification; it cannot force a command into the foreground.",
     promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
     promptGuidelines: [
       "A result of `(async)` means the command is still running in the background and you will be woken with its exit status and the tail of its output. Do not poll its log file in the meantime.",
       "Never use sleep, timeout or a wait loop to wait for anything. If a command needs time, it is already backgrounded.",
       "Pass `heartbeat: false` when launching something meant to keep running, such as a server or follow-mode output, so it does not report every minute.",
+      "Pass `async: true` when you already know the work is unbounded (a load, a restore, a whole-suite run) to skip classification and background it immediately. It cannot move a command back into the foreground.",
       "Every backgrounded command carries a hidden note holding the classifier's verdict, the reason for it, confidence, probabilities and latency. A short-classified command carries the same stats as one `Diagnostics:` line appended to its output. Refer to either only when asked how a command was classified.",
     ],
     parameters: bashSchema,
 
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const command = params.command.trim();
+      const forced = params.async === true;
 
+      // A forced call says so instead of reporting statistics it never
+      // gathered, and skips the request. A forced call also cannot be forced
+      // into the foreground: the parameter only ever moves work off the prompt.
       // An empty command is a no-op, and every engine answers it in
       // milliseconds; classifying it spends a round trip to learn nothing.
-      const classification: Classification = command
-        ? await classify(command)
-        : {
-            verdict: "short",
+      const classification: Classification = forced
+        ? {
+            verdict: "long",
             confidence: null,
             probabilities: null,
             latencyMs: null,
-            reason: "empty command",
-          };
+            reason: "forced by async: true",
+          }
+        : command
+          ? await classify(command)
+          : {
+              verdict: "short",
+              confidence: null,
+              probabilities: null,
+              latencyMs: null,
+              reason: "empty command",
+            };
 
+      // A forced call with no command would start a shell that exits at once,
+      // so the empty-command no-op wins over the force.
       if (classification.verdict === "short") {
         // Built here rather than before classification: a backgrounded command
         // never calls the built-in implementation, so constructing it up front
@@ -481,7 +502,9 @@ export default function (pi: ExtensionAPI) {
           customType: "auto-bash",
           display: false,
           content: [
-            "Command backgrounded automatically.",
+            forced
+              ? "Command backgrounded (async: true)."
+              : "Command backgrounded automatically.",
             describeClassification(classification),
             "It is running detached; you will be woken with its exit status and the tail of its output.",
             "",
